@@ -6,8 +6,6 @@
 <title>Motion-blur cursor</title>
 <style>
   body { margin: 0; min-height: 100vh; font-family: system-ui, sans-serif; background: #f4f4f5; color: #18181b; }
-  /* Applied by JS only, so the system cursor stays if the script fails. */
-  .no-cursor, .no-cursor * { cursor: none !important; }
   canvas { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 9999; }
   .panel { position: fixed; top: 16px; left: 16px; z-index: 1; background: rgba(255,255,255,.92); border: 1px solid #d4d4d8; border-radius: 10px; padding: 14px 16px; width: 260px; }
   .panel label { display: block; font-size: 14px; margin: 10px 0 4px; }
@@ -31,7 +29,7 @@
 
 <main>
   <h1>Motion-blur cursor</h1>
-  <p>Move the mouse quickly — the cursor smears along its path. Slow down and it is sharp again. Tune it with the sliders.</p>
+  <p>Move the mouse — the pointer leaves a dark trail along its real path. Blur strength keeps the oldest sample for N ms; maximum smear caps the trail length in px. Stop and it is gone within the strength.</p>
   <div class="row">
     <button type="button">A button</button>
     <a href="#">A link</a>
@@ -41,7 +39,6 @@
 
 <script>
 "use strict";
-document.documentElement.classList.add("no-cursor");
 
 const canvas = document.getElementById("c");
 const ctx = canvas.getContext("2d");
@@ -58,110 +55,98 @@ strengthEl.addEventListener("input", syncOutputs);
 maxEl.addEventListener("input", syncOutputs);
 syncOutputs();
 
-// Arrow outline, tip at (0,0).
-const ARROW = [[0,0],[0,19],[5,15],[8,22],[11,20],[8,14],[13,14]];
+// Timestamped pointer samples, newest last. The canvas draws only this trail;
+// the pointer itself is the system cursor, so nothing drawn here can lag.
+const samples = [];
 
-// Smear (px) from speed (px/s): strength is ms of travel, capped at max.
-function smearFor(speed, strengthMs, maxPx) {
-  return Math.min(speed * strengthMs / 1000, maxPx);
+addEventListener("pointermove", e => {
+  const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+  if (!evs.length) evs = [e];
+  for (const ev of evs) samples.push({ x: ev.clientX, y: ev.clientY, t: ev.timeStamp });
+});
+// Pointer gone: drop the trail immediately.
+document.addEventListener("pointerleave", () => { samples.length = 0; });
+
+// Index of the oldest sample to keep: samples must be newer than `strength`
+// ms and the polyline through them no longer than `maxSmear` px, ending at
+// the newest sample. All subpaths end up as a single stroked polyline, so
+// there are no seams, ghost copies, or darker overlaps.
+function suffixStart(samples, strength, maxSmear, now) {
+  const minT = now - strength;
+  let start = samples.length - 1;
+  let len = 0;
+  for (let i = samples.length - 1; i > 0; i--) {
+    if (samples[i - 1].t < minT) break;
+    const seg = Math.hypot(samples[i].x - samples[i - 1].x, samples[i].y - samples[i - 1].y);
+    if (len + seg > maxSmear) break;
+    len += seg;
+    start = i - 1;
+  }
+  return start;
 }
-console.assert(smearFor(1000, 100, 500) === 100);
-console.assert(smearFor(10000, 100, 50) === 50);
-console.assert(smearFor(0, 100, 50) === 0);
+
+// Self-check on the pure part above.
+const FIXTURE = [
+  { x: 0, y: 0, t: 0 },
+  { x: 10, y: 0, t: 5 },
+  { x: 20, y: 0, t: 10 },
+];
+console.assert(suffixStart(FIXTURE, 1000, 1000, 10) === 0); // everything fits
+console.assert(suffixStart(FIXTURE, 6, 1000, 10) === 1);    // oldest sample too old
+console.assert(suffixStart(FIXTURE, 1000, 15, 10) === 1);   // length cap cuts it
+console.assert(suffixStart(FIXTURE, 1000, 1000, 10) === 0);
 
 function resize() {
   const dpr = window.devicePixelRatio || 1;
-  canvas.width = innerWidth * dpr;
-  canvas.height = innerHeight * dpr;
+  // Backing store from clientWidth/clientHeight: CSS width excludes the
+  // scrollbar, innerWidth does not — using innerWidth offset the trail.
+  canvas.width = canvas.clientWidth * dpr;
+  canvas.height = canvas.clientHeight * dpr;
 }
 addEventListener("resize", resize);
 resize();
 
-let x = 0, y = 0, vx = 0, vy = 0, lastX = 0, lastY = 0, seen = false, inside = false;
-addEventListener("mousemove", e => {
-  if (!seen) { lastX = e.clientX; lastY = e.clientY; seen = true; }
-  x = e.clientX; y = e.clientY; inside = true;
-});
-document.addEventListener("mouseleave", () => { inside = false; seen = false; });
-
-function arrowPath(path, ox, oy) {
-  path.moveTo(ox + ARROW[0][0], oy + ARROW[0][1]);
-  for (let i = 1; i < ARROW.length; i++) path.lineTo(ox + ARROW[i][0], oy + ARROW[i][1]);
-  path.closePath();
-}
-
 function draw() {
   const dpr = window.devicePixelRatio || 1;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, innerWidth, innerHeight);
-  if (!inside) return;
+  ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
 
-  const speed = Math.hypot(vx, vy);
-  const smear = smearFor(speed, +strengthEl.value, +maxEl.value);
+  const strength = +strengthEl.value;
+  const maxSmear = +maxEl.value;
+  const now = performance.now();
 
+  // Drop samples older than the strength window so the trail vanishes
+  // `strength` ms after the pointer stops (and never leaves a stale point
+  // that would draw a phantom segment on the next move).
+  const minT = now - strength;
+  while (samples.length && samples[0].t < minT) samples.shift();
+
+  if (samples.length < 2) return;
+
+  const start = suffixStart(samples, strength, maxSmear, now);
+  if (start) samples.splice(0, start);
+  if (samples.length < 2) return;
+
+  // One continuous stroked shape through the real pointer path (curves
+  // included), dark on the background, fading to transparent at the tail.
+  // shortcut: straight-line gradient tail->head instead of per-sample age.
+  ctx.beginPath();
+  ctx.moveTo(samples[0].x, samples[0].y);
+  for (let i = 1; i < samples.length; i++) ctx.lineTo(samples[i].x, samples[i].y);
+  ctx.lineCap = "round";
   ctx.lineJoin = "round";
-  ctx.lineWidth = 1.5;
-  ctx.strokeStyle = "#000";
+  ctx.lineWidth = 10;
 
-  if (smear < 1.5) {
-    const p = new Path2D();
-    arrowPath(p, x, y);
-    ctx.fillStyle = "#fff";
-    ctx.fill(p);
-    ctx.stroke(p);
-    return;
-  }
-
-  // One swept shape (front arrow + trailing copy + edge quads, filled once):
-  // a continuous smear, not discrete ghost copies.
-  const ux = vx / speed, uy = vy / speed;
-  const tx = -ux * smear, ty = -uy * smear;
-  const p = new Path2D();
-  arrowPath(p, x, y);
-  arrowPath(p, x + tx, y + ty);
-  for (let i = 0; i < ARROW.length; i++) {
-    const a = ARROW[i], b = ARROW[(i + 1) % ARROW.length];
-    p.moveTo(x + a[0], y + a[1]);
-    p.lineTo(x + b[0], y + b[1]);
-    p.lineTo(x + tx + b[0], y + ty + b[1]);
-    p.lineTo(x + tx + a[0], y + ty + a[1]);
-    p.closePath();
-  }
-
-  // Opaque at the leading edge, fading to transparent at the tail.
-  let lo = Infinity, hi = -Infinity;
-  for (const [px, py] of ARROW) {
-    const s = px * ux + py * uy;
-    lo = Math.min(lo, s); hi = Math.max(hi, s);
-  }
-  const plateau = smear > hi - lo ? 1 - (hi - lo) / smear : 0;
-  const g = ctx.createLinearGradient(x, y, x + tx, y + ty);
-  g.addColorStop(0, "rgba(255,255,255,1)");
-  if (plateau > 0) g.addColorStop(plateau, "rgba(255,255,255,1)");
-  g.addColorStop(1, "rgba(255,255,255,0)");
-  ctx.fillStyle = g;
-  ctx.fill(p);
-
-  // Sharp outline on the leading edge only.
-  const front = new Path2D();
-  arrowPath(front, x, y);
-  ctx.stroke(front);
+  const head = samples[samples.length - 1];
+  const tail = samples[0];
+  const g = ctx.createLinearGradient(tail.x, tail.y, head.x, head.y);
+  g.addColorStop(0, "rgba(24, 24, 27, 0)");
+  g.addColorStop(1, "#18181b");
+  ctx.strokeStyle = g;
+  ctx.stroke();
 }
 
-let prevT = performance.now();
-function frame(t) {
-  const dt = Math.max(1, t - prevT);
-  prevT = t;
-  if (inside && seen) {
-    // Velocity from elapsed time, so smear is refresh-rate independent.
-    // Exponential smoothing with a time constant, also frame-rate independent.
-    const a = 1 - Math.exp(-dt / 30);
-    vx += ((x - lastX) / dt * 1000 - vx) * a;
-    vy += ((y - lastY) / dt * 1000 - vy) * a;
-    lastX = x; lastY = y;
-  } else {
-    vx = vy = 0;
-  }
+function frame() {
   draw();
   requestAnimationFrame(frame);
 }
