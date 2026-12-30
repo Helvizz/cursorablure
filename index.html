@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Motion-blur cursor</title>
+<style>
+  body { margin: 0; min-height: 100vh; font-family: system-ui, sans-serif; background: #f4f4f5; color: #18181b; }
+  /* Applied by JS only, so the system cursor stays if the script fails. */
+  .no-cursor, .no-cursor * { cursor: none !important; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 9999; }
+  .panel { position: fixed; top: 16px; left: 16px; z-index: 1; background: rgba(255,255,255,.92); border: 1px solid #d4d4d8; border-radius: 10px; padding: 14px 16px; width: 260px; }
+  .panel label { display: block; font-size: 14px; margin: 10px 0 4px; }
+  .panel output { font-variant-numeric: tabular-nums; color: #52525b; }
+  .panel input[type="range"] { width: 100%; }
+  main { max-width: 640px; margin: 0 auto; padding: 120px 24px 40px; text-align: center; }
+  main p { color: #52525b; }
+  main .row { margin-top: 24px; display: flex; gap: 12px; justify-content: center; align-items: center; flex-wrap: wrap; }
+  button, a { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid #a1a1aa; background: #fff; color: inherit; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div class="panel">
+  <label for="strength">Blur strength <output id="strengthOut"></output></label>
+  <input type="range" id="strength" min="0" max="300" step="1" value="90">
+  <label for="maxSmear">Maximum smear <output id="maxOut"></output></label>
+  <input type="range" id="maxSmear" min="0" max="250" step="1" value="100">
+</div>
+
+<main>
+  <h1>Motion-blur cursor</h1>
+  <p>Move the mouse quickly — the cursor smears along its path. Slow down and it is sharp again. Tune it with the sliders.</p>
+  <div class="row">
+    <button type="button">A button</button>
+    <a href="#">A link</a>
+    <label><input type="checkbox"> A checkbox</label>
+  </div>
+</main>
+
+<script>
+"use strict";
+document.documentElement.classList.add("no-cursor");
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const strengthEl = document.getElementById("strength");
+const maxEl = document.getElementById("maxSmear");
+const strengthOut = document.getElementById("strengthOut");
+const maxOut = document.getElementById("maxOut");
+
+function syncOutputs() {
+  strengthOut.textContent = strengthEl.value + " ms";
+  maxOut.textContent = maxEl.value + " px";
+}
+strengthEl.addEventListener("input", syncOutputs);
+maxEl.addEventListener("input", syncOutputs);
+syncOutputs();
+
+// Arrow outline, tip at (0,0).
+const ARROW = [[0,0],[0,19],[5,15],[8,22],[11,20],[8,14],[13,14]];
+
+// Smear (px) from speed (px/s): strength is ms of travel, capped at max.
+function smearFor(speed, strengthMs, maxPx) {
+  return Math.min(speed * strengthMs / 1000, maxPx);
+}
+console.assert(smearFor(1000, 100, 500) === 100);
+console.assert(smearFor(10000, 100, 50) === 50);
+console.assert(smearFor(0, 100, 50) === 0);
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = innerWidth * dpr;
+  canvas.height = innerHeight * dpr;
+}
+addEventListener("resize", resize);
+resize();
+
+let x = 0, y = 0, vx = 0, vy = 0, lastX = 0, lastY = 0, seen = false, inside = false;
+addEventListener("mousemove", e => {
+  if (!seen) { lastX = e.clientX; lastY = e.clientY; seen = true; }
+  x = e.clientX; y = e.clientY; inside = true;
+});
+document.addEventListener("mouseleave", () => { inside = false; seen = false; });
+
+function arrowPath(path, ox, oy) {
+  path.moveTo(ox + ARROW[0][0], oy + ARROW[0][1]);
+  for (let i = 1; i < ARROW.length; i++) path.lineTo(ox + ARROW[i][0], oy + ARROW[i][1]);
+  path.closePath();
+}
+
+function draw() {
+  const dpr = window.devicePixelRatio || 1;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, innerWidth, innerHeight);
+  if (!inside) return;
+
+  const speed = Math.hypot(vx, vy);
+  const smear = smearFor(speed, +strengthEl.value, +maxEl.value);
+
+  ctx.lineJoin = "round";
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = "#000";
+
+  if (smear < 1.5) {
+    const p = new Path2D();
+    arrowPath(p, x, y);
+    ctx.fillStyle = "#fff";
+    ctx.fill(p);
+    ctx.stroke(p);
+    return;
+  }
+
+  // One swept shape (front arrow + trailing copy + edge quads, filled once):
+  // a continuous smear, not discrete ghost copies.
+  const ux = vx / speed, uy = vy / speed;
+  const tx = -ux * smear, ty = -uy * smear;
+  const p = new Path2D();
+  arrowPath(p, x, y);
+  arrowPath(p, x + tx, y + ty);
+  for (let i = 0; i < ARROW.length; i++) {
+    const a = ARROW[i], b = ARROW[(i + 1) % ARROW.length];
+    p.moveTo(x + a[0], y + a[1]);
+    p.lineTo(x + b[0], y + b[1]);
+    p.lineTo(x + tx + b[0], y + ty + b[1]);
+    p.lineTo(x + tx + a[0], y + ty + a[1]);
+    p.closePath();
+  }
+
+  // Opaque at the leading edge, fading to transparent at the tail.
+  let lo = Infinity, hi = -Infinity;
+  for (const [px, py] of ARROW) {
+    const s = px * ux + py * uy;
+    lo = Math.min(lo, s); hi = Math.max(hi, s);
+  }
+  const plateau = smear > hi - lo ? 1 - (hi - lo) / smear : 0;
+  const g = ctx.createLinearGradient(x, y, x + tx, y + ty);
+  g.addColorStop(0, "rgba(255,255,255,1)");
+  if (plateau > 0) g.addColorStop(plateau, "rgba(255,255,255,1)");
+  g.addColorStop(1, "rgba(255,255,255,0)");
+  ctx.fillStyle = g;
+  ctx.fill(p);
+
+  // Sharp outline on the leading edge only.
+  const front = new Path2D();
+  arrowPath(front, x, y);
+  ctx.stroke(front);
+}
+
+let prevT = performance.now();
+function frame(t) {
+  const dt = Math.max(1, t - prevT);
+  prevT = t;
+  if (inside && seen) {
+    // Velocity from elapsed time, so smear is refresh-rate independent.
+    // Exponential smoothing with a time constant, also frame-rate independent.
+    const a = 1 - Math.exp(-dt / 30);
+    vx += ((x - lastX) / dt * 1000 - vx) * a;
+    vy += ((y - lastY) / dt * 1000 - vy) * a;
+    lastX = x; lastY = y;
+  } else {
+    vx = vy = 0;
+  }
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
