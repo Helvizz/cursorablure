@@ -149,22 +149,24 @@ function start() {
   function frame() {
     requestAnimationFrame(frame);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    if (!samples.length) return;
+    if (!samples.length || gl.isContextLost()) return;
     const now = performance.now(), shutter = +strengthEl.value, max = +maxEl.value;
     while (samples.length > 1 && samples[1].t < now - shutter) samples.shift();
 
-    const [hx, hy] = posAt(samples, now);
-    let len = 0, px = hx, py = hy;
-    for (let i = 0; i < N; i++) {
-      const [x, y] = posAt(samples, now - shutter * i / (N - 1));
-      len += Math.hypot(x - px, y - py);
-      px = x; py = y;
-      off[i * 2] = x - hx; off[i * 2 + 1] = y - hy;
+    const at = (i, span) => posAt(samples, now - span * i / (N - 1));
+    const [hx, hy] = at(0, 0);
+    // Over the cap: shorten the shutter, so the smear stays on the real path.
+    let span = shutter, len = 0, px = hx, py = hy;
+    for (let i = 1; i < N; i++) {
+      const [x, y] = at(i, shutter);
+      const d = Math.hypot(x - px, y - py);
+      if (len + d > max) { span = shutter * (i - 1 + (max - len) / d) / (N - 1); len = max; break; }
+      len += d; px = x; py = y;
     }
-    const scale = len > max ? max / len : 1;
     let x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-    for (let i = 0; i < N * 2; i += 2) {
-      const x = off[i] *= scale, y = off[i + 1] *= scale;
+    for (let i = 0; i < N; i++) {
+      const [px, py] = at(i, span);
+      const x = off[i * 2] = px - hx, y = off[i * 2 + 1] = py - hy;
       x0 = Math.min(x0, x); x1 = Math.max(x1, x);
       y0 = Math.min(y0, y); y1 = Math.max(y1, y);
     }
@@ -175,9 +177,10 @@ function start() {
     // Lift faint alpha while moving, else a long smear is nearly invisible.
     gl.uniform1f(uGamma, 1 - 0.55 * Math.min(1, len / 30));
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    // Hide the system cursor only once ours is on screen.
+    document.documentElement.classList.add("no-cursor");
   }
   requestAnimationFrame(frame);
-  document.documentElement.classList.add("no-cursor");
   // shortcut: no restore after GPU context loss, reload the page to get the blur back.
   canvas.addEventListener("webglcontextlost", () => document.documentElement.classList.remove("no-cursor"));
 }
