@@ -13,30 +13,25 @@
   .panel label { display: block; font-size: 14px; margin: 10px 0 4px; }
   .panel output { font-variant-numeric: tabular-nums; color: #52525b; }
   .panel input[type="range"] { width: 100%; }
+  .ball { position: fixed; top: 0; left: 0; width: 56px; height: 56px; border-radius: 50%; background: #52525b; z-index: 2; touch-action: none; cursor: grab; }
   main { max-width: 640px; margin: 0 auto; padding: 120px 24px 40px; text-align: center; }
   main p { color: #52525b; }
-  main .row { margin-top: 24px; display: flex; gap: 12px; justify-content: center; align-items: center; flex-wrap: wrap; }
-  button, a { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid #a1a1aa; background: #fff; color: inherit; }
+  @media (max-width: 900px) { main { padding-top: 180px; } }
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
 
 <div class="panel">
-  <label for="strength">Blur strength <output id="strengthOut"></output></label>
+  <label for="strength">Blur duration <output id="strengthOut"></output></label>
   <input type="range" id="strength" min="0" max="150" step="1" value="50">
-  <label for="maxSmear">Maximum smear <output id="maxOut"></output></label>
+  <label for="maxSmear">Maximum blur length <output id="maxOut"></output></label>
   <input type="range" id="maxSmear" min="0" max="250" step="1" value="150">
 </div>
 
 <main>
   <h1>Motion-blur cursor</h1>
-  <p>Move the mouse fast and the cursor blurs along its path. Stop and it is sharp.</p>
-  <div class="row">
-    <button type="button">A button</button>
-    <a href="#">A link</a>
-    <label><input type="checkbox"> A checkbox</label>
-  </div>
+  <p>Move the mouse fast to see the cursor blur along its path.</p>
 </main>
 
 <script>
@@ -185,6 +180,103 @@ function start() {
   canvas.addEventListener("webglcontextlost", () => document.documentElement.classList.remove("no-cursor"));
 }
 start();
+
+// Balls: a fast mouse swipe hits them, a drag carries and throws them.
+const R = 28, HIT = 600, MAX = 2500; // radius px; min swipe speed and speed cap, px/s
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const cap = v => clamp(v, -MAX, MAX);
+
+// Equal masses. A held ball does not give way.
+function collide(a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy);
+  if (d >= 2 * R) return;
+  const nx = d ? dx / d : 1, ny = d ? dy / d : 0;
+  const wa = a.held ? 0 : b.held ? 1 : 0.5, wb = 1 - wa;
+  a.x -= nx * (2 * R - d) * wa; a.y -= ny * (2 * R - d) * wa;
+  b.x += nx * (2 * R - d) * wb; b.y += ny * (2 * R - d) * wb;
+  const vn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+  if (vn >= 0) return;
+  const j = -1.9 * vn;
+  a.vx -= j * nx * wa; a.vy -= j * ny * wa;
+  b.vx += j * nx * wb; b.vy += j * ny * wb;
+}
+const A = { x: 0, y: 0, vx: 100, vy: 0 }, B = { x: 50, y: 0, vx: 0, vy: 0 };
+collide(A, B);
+console.assert(B.x - A.x === 2 * R && B.vx > A.vx);
+
+const balls = Array.from({ length: 6 }, (_, i) => {
+  const el = document.body.appendChild(document.createElement("div"));
+  el.className = "ball";
+  const b = { el, x: innerWidth * (i + 1) / 7, y: innerHeight * 0.75, vx: 0, vy: 0, held: false };
+  let gx = 0, gy = 0, t = 0; // grab offset and time of the last drag event
+  el.addEventListener("pointerdown", e => {
+    e.preventDefault();
+    el.setPointerCapture(e.pointerId);
+    b.held = true; b.vx = b.vy = 0;
+    gx = b.x - e.clientX; gy = b.y - e.clientY; t = e.timeStamp;
+  });
+  el.addEventListener("pointermove", e => {
+    if (!b.held) return;
+    const x = e.clientX + gx, y = e.clientY + gy, dt = (e.timeStamp - t) / 1000;
+    if (dt > 0) {
+      b.vx = cap(0.6 * (x - b.x) / dt + 0.4 * b.vx);
+      b.vy = cap(0.6 * (y - b.y) / dt + 0.4 * b.vy);
+      t = e.timeStamp;
+    }
+    b.x = x; b.y = y;
+  });
+  el.addEventListener("lostpointercapture", e => {
+    b.held = false;
+    if (e.timeStamp - t > 80) b.vx = b.vy = 0; // rested before release: no throw
+  });
+  return b;
+});
+
+// Swipe: test the whole path since the last event, so a fast cursor cannot skip over a ball.
+let from = null;
+addEventListener("pointermove", e => {
+  if (e.pointerType === "touch") return;
+  const to = { x: e.clientX, y: e.clientY, t: e.timeStamp };
+  const dt = from ? (to.t - from.t) / 1000 : 0;
+  if (!e.buttons && dt > 0 && dt < 0.05) {
+    const dx = to.x - from.x, dy = to.y - from.y;
+    if (Math.hypot(dx, dy) / dt > HIT) {
+      for (const b of balls) {
+        const k = clamp(((b.x - from.x) * dx + (b.y - from.y) * dy) / (dx * dx + dy * dy), 0, 1);
+        if (Math.hypot(b.x - from.x - dx * k, b.y - from.y - dy * k) < R) {
+          b.vx = cap(0.6 * dx / dt); b.vy = cap(0.6 * dy / dt);
+        }
+      }
+    }
+  }
+  from = to;
+});
+
+let prev = performance.now();
+function step(now) {
+  requestAnimationFrame(step);
+  const dt = clamp((now - prev) / 1000, 0, 0.03);
+  prev = now;
+  const w = document.documentElement.clientWidth, h = innerHeight;
+  for (const b of balls) {
+    if (b.held) continue;
+    b.x += b.vx * dt; b.y += b.vy * dt;
+    const friction = Math.exp(-1.2 * dt);
+    b.vx *= friction; b.vy *= friction;
+  }
+  balls.forEach((a, i) => balls.slice(i + 1).forEach(b => collide(a, b)));
+  for (const b of balls) {
+    if (!b.held) { // walls
+      if (b.x < R) b.vx = Math.abs(b.vx) * 0.8;
+      if (b.x > w - R) b.vx = -Math.abs(b.vx) * 0.8;
+      if (b.y < R) b.vy = Math.abs(b.vy) * 0.8;
+      if (b.y > h - R) b.vy = -Math.abs(b.vy) * 0.8;
+    }
+    b.x = clamp(b.x, R, w - R); b.y = clamp(b.y, R, h - R);
+    b.el.style.translate = `${b.x - R}px ${b.y - R}px`;
+  }
+}
+requestAnimationFrame(step);
 </script>
 </body>
 </html>
